@@ -31,7 +31,10 @@ type fakeDialer struct {
 	mutex   sync.Mutex
 	down    map[string]bool
 	stalled map[string]bool
-	dialed  []string
+	// silent addresses accept a connection and answer nothing over it.
+	silent map[string]bool
+	dialed []string
+	pinged int
 }
 
 func (d *fakeDialer) dial(ctx context.Context, address string) (*dns.Conn, error) {
@@ -47,7 +50,29 @@ func (d *fakeDialer) dial(ctx context.Context, address string) (*dns.Conn, error
 	if down {
 		return nil, errRefused
 	}
-	return new(dns.Conn), nil
+	client, _ := net.Pipe()
+	return &dns.Conn{Conn: &addressedConn{Conn: client, address: address}}, nil
+}
+
+// addressedConn is a connection whose far end is at address.
+type addressedConn struct {
+	net.Conn
+	address string
+}
+
+func (c *addressedConn) RemoteAddr() net.Addr { return testAddr{"tcp", c.address} }
+
+func (d *fakeDialer) ping(ctx context.Context, connection *dns.Conn) error {
+	d.mutex.Lock()
+	d.pinged++
+	remoteAddress := connection.RemoteAddr()
+	silent := remoteAddress != nil && d.silent[remoteAddress.String()]
+	d.mutex.Unlock()
+	if silent {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return nil
 }
 
 // takeDialed returns the addresses dialed since it was last called.
@@ -93,7 +118,7 @@ func TestUpstreams_Connect(t *testing.T) {
 				for _, address := range testCase.stalled {
 					dialer.stalled[address] = true
 				}
-				servers := newUpstreams([]string{firstAddress, secondAddress}, dialer.dial)
+				servers := newUpstreams([]string{firstAddress, secondAddress}, dialer.dial, dialer.ping)
 
 				ctx, cancel := context.WithTimeout(t.Context(), resolver_config.DefaultRequestTimeout)
 				defer cancel()
@@ -122,7 +147,7 @@ func TestUpstreams_FailedAddressIsRetriedLater(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		dialer := &fakeDialer{down: map[string]bool{firstAddress: true}}
-		servers := newUpstreams([]string{firstAddress, secondAddress}, dialer.dial)
+		servers := newUpstreams([]string{firstAddress, secondAddress}, dialer.dial, dialer.ping)
 
 		connect := func(step string, want ...string) {
 			t.Helper()
@@ -161,7 +186,7 @@ func TestUpstreams_OneRequestRetries(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		dialer := &fakeDialer{stalled: map[string]bool{firstAddress: true}}
-		servers := newUpstreams([]string{firstAddress, secondAddress}, dialer.dial)
+		servers := newUpstreams([]string{firstAddress, secondAddress}, dialer.dial, dialer.ping)
 		if _, err := servers.connect(t.Context()); err != nil {
 			t.Fatalf("connect: %v", err)
 		}
@@ -195,7 +220,7 @@ func TestUpstreams_CancelledDialIsNotAFailure(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		dialer := &fakeDialer{stalled: map[string]bool{firstAddress: true}}
-		servers := newUpstreams([]string{firstAddress, secondAddress}, dialer.dial)
+		servers := newUpstreams([]string{firstAddress, secondAddress}, dialer.dial, dialer.ping)
 
 		ctx, cancel := context.WithCancel(t.Context())
 		time.AfterFunc(100*time.Millisecond, cancel)
@@ -209,6 +234,170 @@ func TestUpstreams_CancelledDialIsNotAFailure(t *testing.T) {
 			t.Fatalf("order after a cancelled dial = %v; want the first still preferred", order)
 		}
 	})
+}
+
+// Being slow counts against an address only when it was given time enough; being
+// refused always does.
+func TestUpstreams_LittleTimeLeft(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name      string
+		left      time.Duration
+		refuses   bool
+		wantFirst string
+	}{
+		{name: "slow with time enough", left: 4 * time.Second, wantFirst: secondAddress},
+		{name: "slow with little time", left: 2 * time.Second, wantFirst: firstAddress},
+		{name: "refused with little time", left: 2 * time.Second, refuses: true, wantFirst: secondAddress},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				dialer := &fakeDialer{
+					down:    map[string]bool{firstAddress: testCase.refuses},
+					stalled: map[string]bool{firstAddress: !testCase.refuses},
+				}
+				servers := newUpstreams([]string{firstAddress, secondAddress}, dialer.dial, dialer.ping)
+				ctx, cancel := context.WithTimeout(t.Context(), testCase.left)
+				defer cancel()
+				if _, err := servers.connect(ctx); err != nil {
+					t.Fatalf("connect: %v", err)
+				}
+				if order := servers.order(); order[0] != testCase.wantFirst {
+					t.Fatalf("order = %v; want %s first", order, testCase.wantFirst)
+				}
+			})
+		})
+	}
+}
+
+// A timed-out query makes the next connection prove that the server answers,
+// and only a server that does not is passed over.
+func TestUpstreams_Suspect(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name       string
+		suspect    string
+		silent     bool
+		wantAnswer string
+		wantPings  int
+	}{
+		{name: "not suspected", wantAnswer: firstAddress},
+		{name: "answers", suspect: firstAddress, wantAnswer: firstAddress, wantPings: 1},
+		{name: "silent", suspect: firstAddress, silent: true, wantAnswer: secondAddress, wantPings: 1},
+		{name: "another server's address", suspect: "192.0.2.3:853", wantAnswer: firstAddress},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				dialer := &fakeDialer{silent: map[string]bool{firstAddress: testCase.silent}}
+				servers := newUpstreams([]string{firstAddress, secondAddress}, dialer.dial, dialer.ping)
+				if testCase.suspect != "" {
+					servers.suspect(testAddr{"tcp", testCase.suspect})
+				}
+				// The second connect finds what the first one settled.
+				for range 2 {
+					connection, err := servers.connect(t.Context())
+					if err != nil {
+						t.Fatalf("connect: %v", err)
+					}
+					if address := connection.RemoteAddr().String(); address != testCase.wantAnswer {
+						t.Fatalf("connected to %s; want %s", address, testCase.wantAnswer)
+					}
+				}
+				if dialer.pinged != testCase.wantPings {
+					t.Fatalf("pinged %d times; want %d", dialer.pinged, testCase.wantPings)
+				}
+			})
+		})
+	}
+}
+
+// Each failure and recovery is logged once, also after an outage of both, when
+// the second is back without anything having dialed it to find out.
+//
+//nolint:paralleltest // It replaces the default logger.
+func TestUpstreams_LogsEachChangeOnce(t *testing.T) {
+	sink := new(lockedBuffer)
+	previous := slog.Default()
+	slog.SetDefault(productionLogger(sink))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	synctest.Test(t, func(t *testing.T) {
+		dialer := &fakeDialer{down: map[string]bool{}, silent: map[string]bool{}}
+		servers := newUpstreams([]string{firstAddress, secondAddress}, dialer.dial, dialer.ping)
+		setBoth := func(down bool) {
+			dialer.setDown(firstAddress, down)
+			dialer.setDown(secondAddress, down)
+		}
+		// An outage of two minutes, asked about every ten seconds.
+		outage := func() {
+			setBoth(true)
+			for range 12 {
+				if _, err := servers.connect(t.Context()); err == nil {
+					t.Fatal("connected to a server that is down")
+				}
+				time.Sleep(10 * time.Second)
+			}
+		}
+		healthy := func() {
+			setBoth(false)
+			for range 12 {
+				time.Sleep(10 * time.Second)
+				if _, err := servers.connect(t.Context()); err != nil {
+					t.Fatalf("connect: %v", err)
+				}
+			}
+		}
+		outage()
+		healthy()
+		outage()
+
+		// Accepting connections again is not being back.
+		setBoth(false)
+		dialer.silent[firstAddress] = true
+		time.Sleep(upstreamRetryInterval)
+		connection, err := servers.connect(t.Context())
+		if err != nil {
+			t.Fatalf("connect: %v", err)
+		}
+		if address := connection.RemoteAddr().String(); address != secondAddress {
+			t.Fatalf("connected to %s; want the one that answers", address)
+		}
+	})
+
+	var changes []string
+	for _, line := range sink.lines() {
+		assertUniqueKeys(t, line)
+		var document struct {
+			Event struct {
+				Action string `json:"action"`
+			} `json:"event"`
+			Server struct {
+				Ip string `json:"ip"`
+			} `json:"server"`
+		}
+		if err := json.Unmarshal([]byte(line), &document); err != nil {
+			t.Fatalf("unmarshal %s: %v", line, err)
+		}
+		changes = append(changes, strings.TrimPrefix(document.Event.Action, "dns_upstream_")+" "+document.Server.Ip)
+	}
+	// The second's recovery from the first outage goes unseen, nothing having
+	// needed it, but its next failure is told of.
+	want := []string{
+		"failed 192.0.2.1", "failed 192.0.2.2", "recovered 192.0.2.1",
+		"failed 192.0.2.1", "failed 192.0.2.2", "recovered 192.0.2.2",
+	}
+	slices.Sort(changes[:min(2, len(changes))])
+	if !slices.Equal(changes, want) {
+		t.Fatalf("logged %q; want %q", changes, want)
+	}
 }
 
 func TestNew_ServerAddresses(t *testing.T) {
@@ -300,6 +489,56 @@ func TestServeDNS_FailsOver(t *testing.T) {
 				t.Fatalf("answer = %v; want 198.51.100.2", reply.Answer[0])
 			}
 		})
+	}
+}
+
+// A server that accepts connections and answers nothing is left within the
+// request that finds out, and the ones after it do not wait for it.
+func TestServeDNS_FailsOverFromASilentServer(t *testing.T) {
+	t.Parallel()
+
+	first := startUpstream(t, func(*dns.Msg) *dns.Msg { return nil })
+	second := startUpstream(t, answerWith("198.51.100.2"))
+	roots := first.roots.Clone()
+	roots.AddCert(second.certificate)
+	resolver := newFailoverResolver(t, roots, first.address, second.address)
+
+	for i, name := range []string{"one.example.", "two.example.", "three.example."} {
+		start := time.Now()
+		reply := ask(resolver, "udp", newQuery(name, dns.TypeA))
+		if reply == nil || reply.Rcode != dns.RcodeSuccess {
+			t.Fatalf("%s: rcode = %s; want NOERROR from the second server", name, rcodeOf(reply))
+		}
+		if elapsed := time.Since(start); i > 0 && elapsed > time.Second {
+			t.Fatalf("%s took %v; want it not to wait for the silent server", name, elapsed)
+		}
+	}
+}
+
+// A name the upstream never answers is not the upstream failing: it answers the
+// ping, and stays the one that is used.
+func TestServeDNS_UnansweredNameKeepsTheServer(t *testing.T) {
+	t.Parallel()
+
+	first := startUpstream(t, func(query *dns.Msg) *dns.Msg {
+		if query.Question[0].Name == "lost.example." {
+			return nil
+		}
+		return answerWith("198.51.100.1")(query)
+	})
+	second := startUpstream(t, answerWith("198.51.100.2"))
+	roots := first.roots.Clone()
+	roots.AddCert(second.certificate)
+	resolver := newFailoverResolver(t, roots, first.address, second.address)
+
+	if reply := ask(resolver, "udp", newQuery("lost.example.", dns.TypeA)); reply == nil || reply.Rcode != dns.RcodeServerFailure {
+		t.Fatalf("lost: rcode = %s; want SERVFAIL", rcodeOf(reply))
+	}
+	if reply := ask(resolver, "udp", newQuery("found.example.", dns.TypeA)); reply == nil || reply.Rcode != dns.RcodeSuccess {
+		t.Fatalf("found: rcode = %s; want NOERROR", rcodeOf(reply))
+	}
+	if accepted := second.accepted.Load(); accepted != 0 {
+		t.Fatalf("the second server was dialed %d times; want the first kept", accepted)
 	}
 }
 

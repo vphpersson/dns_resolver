@@ -39,10 +39,12 @@ type answerFunc func(query *dns.Msg) *dns.Msg
 // testUpstream is a DoT server on localhost standing in for the forwarder. It
 // records every query it is sent and how many connections it accepted.
 type testUpstream struct {
-	address  string
-	roots    *x509.CertPool
-	server   *dns.Server
-	accepted atomic.Int64
+	address string
+	roots   *x509.CertPool
+	// certificate is the one in roots, to trust several upstreams at once.
+	certificate *x509.Certificate
+	server      *dns.Server
+	accepted    atomic.Int64
 
 	mu          sync.Mutex
 	queries     []*dns.Msg
@@ -103,7 +105,7 @@ func (l *countingListener) Accept() (net.Conn, error) {
 	return connection, err
 }
 
-func testCertificate(t *testing.T) (tls.Certificate, *x509.CertPool) {
+func testCertificate(t *testing.T) (tls.Certificate, *x509.Certificate) {
 	t.Helper()
 
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -128,16 +130,16 @@ func testCertificate(t *testing.T) (tls.Certificate, *x509.CertPool) {
 	if err != nil {
 		t.Fatalf("parse certificate: %v", err)
 	}
-	roots := x509.NewCertPool()
-	roots.AddCert(certificate)
-	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}, roots
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}, certificate
 }
 
 func startUpstream(t *testing.T, answer answerFunc) *testUpstream {
 	t.Helper()
 
-	certificate, roots := testCertificate(t)
-	upstream := &testUpstream{roots: roots}
+	certificate, parsed := testCertificate(t)
+	roots := x509.NewCertPool()
+	roots.AddCert(parsed)
+	upstream := &testUpstream{roots: roots, certificate: parsed}
 
 	var listenConfig net.ListenConfig
 	listener, err := listenConfig.Listen(t.Context(), "tcp", "127.0.0.1:0")

@@ -266,6 +266,7 @@ func writeErrorResponse(responseWriter dns.ResponseWriter, request *dns.Msg, rco
 type DotConfig struct {
 	Client         *dns.Client
 	ConnectionPool *connection_pool.Pool[*dns.Conn]
+	upstreams      *upstreams
 }
 
 // blocklistSet is the value stored behind Resolver.blocklists. It owns both
@@ -483,7 +484,7 @@ func (r *Resolver) handleDot(ctx context.Context, request *dns.Msg) (*dns.Msg, e
 			break
 		}
 
-		response, retry, err := r.exchangeDot(ctx, request, client, connectionPool)
+		response, retry, err := r.exchangeDot(ctx, request, dotConfig)
 		if err == nil {
 			return response, nil
 		}
@@ -502,22 +503,24 @@ func (r *Resolver) handleDot(ctx context.Context, request *dns.Msg) (*dns.Msg, e
 func (r *Resolver) exchangeDot(
 	ctx context.Context,
 	request *dns.Msg,
-	client *dns.Client,
-	connectionPool *connection_pool.Pool[*dns.Conn],
+	dotConfig *DotConfig,
 ) (*dns.Msg, bool, error) {
+	connectionPool := dotConfig.ConnectionPool
 	connection, err := connectionPool.Get(ctx)
 	if err != nil {
 		return nil, false, altshiftErrors.New(fmt.Errorf("connection pool get: %w", err), connectionPool)
 	}
 
-	response, err := r.exchangeOnConnection(ctx, request, client, connection)
+	response, err := r.exchangeOnConnection(ctx, request, dotConfig.Client, connection)
 	// Put closes the connection when the exchange failed on it.
 	connectionPool.Put(ctx, connection, err)
 	if err != nil {
 		// The upstream closing one pooled connection is most often it closing
 		// them all, as on a restart, so the next attempt dials rather than
 		// spend itself on another of them.
-		if isDeadConnection(err) {
+		// After a timeout with another server to turn to, it dials so that
+		// the one that did not answer is pinged.
+		if isDeadConnection(err) || (isTimeout(err) && dotConfig.upstreams.suspect(connection.RemoteAddr())) {
 			connectionPool.DropIdle(ctx)
 		}
 		return nil, true, err
@@ -1302,6 +1305,19 @@ func New(ctx context.Context, mode string, serverAddresses []string, serverName 
 			ReadTimeout:  exchangeTimeout,
 			WriteTimeout: exchangeTimeout,
 		}
+		// A lightweight query keeps a connection alive (resetting the upstream's
+		// idle timer) and confirms it is still usable. Only a transport error
+		// marks it dead; any rcode is fine, so the bare miekg exchange is used
+		// rather than dns_utils.ExchangeWithConn.
+		ping := func(ctx context.Context, connection *dns.Conn) error {
+			if connection == nil {
+				return altshiftErrors.NewWithTrace(nil_error.New("connection"))
+			}
+			pingMessage := new(dns.Msg)
+			pingMessage.SetQuestion(".", dns.TypeNS)
+			_, _, err := client.ExchangeWithConnContext(ctx, pingMessage, connection)
+			return err
+		}
 		servers := newUpstreams(
 			serverAddresses,
 			func(ctx context.Context, address string) (*dns.Conn, error) {
@@ -1318,6 +1334,7 @@ func New(ctx context.Context, mode string, serverAddresses []string, serverName 
 				}
 				return connection, nil
 			},
+			ping,
 		)
 		connectionPool := connection_pool.New[*dns.Conn](servers.connect)
 		if config.MaxConnections > 0 {
@@ -1326,22 +1343,17 @@ func New(ctx context.Context, mode string, serverAddresses []string, serverName 
 		connectionPool.IdleTimeout = config.IdleTimeout
 		connectionPool.MinIdleConnections = config.MinIdleConnections
 		connectionPool.Ping = func(connection *dns.Conn) error {
-			if connection == nil {
-				return altshiftErrors.NewWithTrace(nil_error.New("connection"))
+			err := ping(ctx, connection)
+			if isTimeout(err) {
+				servers.suspect(connection.RemoteAddr())
 			}
-			// A lightweight query keeps the connection alive (resetting the
-			// upstream's idle timer) and confirms it is still usable. Only a
-			// transport error marks it dead; any rcode is fine, so the bare
-			// miekg exchange is used rather than dns_utils.ExchangeWithConn.
-			pingMessage := new(dns.Msg)
-			pingMessage.SetQuestion(".", dns.TypeNS)
-			_, _, err := client.ExchangeWithConn(pingMessage, connection)
 			return err
 		}
 		resolver.MaintenanceInterval = config.KeepAliveInterval
 		resolver.DotConfig = &DotConfig{
 			Client:         client,
 			ConnectionPool: connectionPool,
+			upstreams:      servers,
 		}
 	case "doq":
 		// Each DoQ query dials anew, with nothing yet to fail over.
