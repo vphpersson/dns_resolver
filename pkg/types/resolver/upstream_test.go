@@ -41,6 +41,7 @@ type answerFunc func(query *dns.Msg) *dns.Msg
 type testUpstream struct {
 	address  string
 	roots    *x509.CertPool
+	server   *dns.Server
 	accepted atomic.Int64
 
 	mu          sync.Mutex
@@ -58,6 +59,15 @@ func (u *testUpstream) closeConnections() {
 	for _, connection := range connections {
 		_ = connection.Close()
 	}
+}
+
+// stop ends the upstream: its connections are closed and new ones refused.
+func (u *testUpstream) stop(t *testing.T) {
+	t.Helper()
+	if err := u.server.Listener.Close(); err != nil {
+		t.Fatalf("listener close: %v", err)
+	}
+	u.closeConnections()
 }
 
 func (u *testUpstream) received() []*dns.Msg {
@@ -156,6 +166,7 @@ func startUpstream(t *testing.T, answer answerFunc) *testUpstream {
 			}
 		}),
 	}
+	upstream.server = server
 	go func() { _ = server.ActivateAndServe() }()
 	<-started
 	t.Cleanup(func() { _ = server.Shutdown() })
@@ -212,7 +223,7 @@ func newTestResolver(t *testing.T, upstream *testUpstream, options ...resolver_c
 		resolver_config.WithIdleTimeout(time.Minute),
 		resolver_config.WithKeepAliveInterval(0),
 	}
-	resolver, err := New(t.Context(), "dot", upstream.address, testServerName, append(baseOptions, options...)...)
+	resolver, err := New(t.Context(), "dot", []string{upstream.address}, testServerName, append(baseOptions, options...)...)
 	if err != nil {
 		t.Fatalf("new resolver: %v", err)
 	}

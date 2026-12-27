@@ -338,7 +338,8 @@ type Resolver struct {
 	// in-flight acquisition abandon a pool that is shutting down.
 	//nolint:containedctx // ServeDNS provides no context; see above.
 	LifetimeContext context.Context
-	ServerAddress   string
+	// ServerAddresses are the upstream's, in order of preference.
+	ServerAddresses []string
 	ServerName      string
 	Cache           *cache.Cache
 	Mode            string
@@ -641,11 +642,14 @@ func (r *Resolver) handleDoq(ctx context.Context, request *dns.Msg) (*dns.Msg, e
 	if request == nil {
 		return nil, nil_error.New("request")
 	}
+	if len(r.ServerAddresses) == 0 {
+		return nil, altshiftErrors.NewWithTrace(empty_error.New("dns servers"))
+	}
 
 	response, err := dnsUtilsQuic.Exchange(
 		ctx,
 		request,
-		r.ServerAddress,
+		r.ServerAddresses[0],
 		&tls.Config{NextProtos: []string{"doq"}, ServerName: r.ServerName},
 		&quic.Config{
 			HandshakeIdleTimeout: 5 * time.Second,
@@ -1242,24 +1246,25 @@ func (r *Resolver) StartConnectionMaintenance(ctx context.Context) {
 	dotConfig.ConnectionPool.StartMaintenance(ctx, r.MaintenanceInterval)
 }
 
-// New constructs a Resolver. Options tune the resolver's settings; in
+// New constructs a Resolver forwarding to the first of serverAddresses that can
+// be reached; "doq" mode takes only one. Options tune the resolver's settings; in
 // particular WithMaxConnections bounds the number of concurrent upstream DoT
 // connections held by the connection pool (a value <= 0 leaves the pool's own
 // default in place, and it has no effect in "doq" mode).
-func New(ctx context.Context, mode string, serverAddress string, serverName string, options ...resolver_config.Option) (*Resolver, error) {
+func New(ctx context.Context, mode string, serverAddresses []string, serverName string, options ...resolver_config.Option) (*Resolver, error) {
 	if mode == "" {
 		return nil, altshiftErrors.NewWithTrace(empty_error.New("mode"))
 	}
 
-	if serverAddress == "" {
-		return nil, altshiftErrors.NewWithTrace(empty_error.New("dns server"))
+	if err := checkServerAddresses(serverAddresses); err != nil {
+		return nil, altshiftErrors.New(fmt.Errorf("check server addresses: %w", err), serverAddresses)
 	}
 
 	config := resolver_config.New(options...)
 
 	resolver := Resolver{
 		LifetimeContext: ctx,
-		ServerAddress:   serverAddress,
+		ServerAddresses: serverAddresses,
 		ServerName:      serverName,
 		Cache: cache.New(
 			cache.WithMaxEntries(config.CacheMaxEntries),
@@ -1297,32 +1302,24 @@ func New(ctx context.Context, mode string, serverAddress string, serverName stri
 			ReadTimeout:  exchangeTimeout,
 			WriteTimeout: exchangeTimeout,
 		}
-		connectionPool := connection_pool.New[*dns.Conn](
-			func(ctx context.Context) (*dns.Conn, error) {
-				if client == nil {
-					return nil, altshiftErrors.NewWithTrace(nil_error.New("dns client"))
-				}
-
-				resolverServerAddress := resolver.ServerAddress
-				if resolverServerAddress == "" {
-					return nil, altshiftErrors.NewWithTrace(empty_error.New("dns server"))
-				}
-
-				connection, err := client.DialContext(ctx, resolverServerAddress)
+		servers := newUpstreams(
+			serverAddresses,
+			func(ctx context.Context, address string) (*dns.Conn, error) {
+				connection, err := client.DialContext(ctx, address)
 				if err != nil {
 					return nil, altshiftErrors.NewWithTrace(
 						fmt.Errorf("client dial context: %w", err),
 						client,
-						resolverServerAddress,
+						address,
 					)
 				}
 				if connection == nil {
 					return nil, altshiftErrors.NewWithTrace(nil_error.New("connection"))
 				}
-
 				return connection, nil
 			},
 		)
+		connectionPool := connection_pool.New[*dns.Conn](servers.connect)
 		if config.MaxConnections > 0 {
 			connectionPool.MaxNumConnections = config.MaxConnections
 		}
@@ -1347,6 +1344,10 @@ func New(ctx context.Context, mode string, serverAddress string, serverName stri
 			ConnectionPool: connectionPool,
 		}
 	case "doq":
+		// Each DoQ query dials anew, with nothing yet to fail over.
+		if len(serverAddresses) > 1 {
+			return nil, altshiftErrors.NewWithTrace(dnsResolverErrors.ErrMultipleServers, serverAddresses)
+		}
 	default:
 		return nil, altshiftErrors.NewWithTrace(fmt.Errorf("%w: %s", dnsResolverErrors.ErrUnsupportedMode, mode))
 	}

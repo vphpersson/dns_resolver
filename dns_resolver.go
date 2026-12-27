@@ -355,7 +355,7 @@ func main() {
 	slog.SetDefault(logger.Logger)
 
 	var verbose bool
-	var forwardAddress string
+	var forwardAddresses []string
 	var serverName string
 	var mode string
 	var listenAddresses []string
@@ -381,7 +381,7 @@ func main() {
 		ProgramName: programName,
 		Description: "Resolve DNS over an encrypted upstream, with caching, hosts and blocklists.",
 		Options: []option.Option{
-			option.NewStringOption('f', "forward", "forward address", true, &forwardAddress),
+			option.NewStringsOption('f', "forward", "upstream address:port, all sharing the server name; with several, in order of preference, the next is used when one cannot be reached (dot mode)", true, &forwardAddresses),
 			option.NewBoolOption('v', "verbose", "whether verbose", false, &verbose),
 			option.NewStringOption('s', "server", "server name", false, &serverName),
 			option.NewStringOption('m', "mode", "mode", true, &mode),
@@ -426,8 +426,8 @@ func main() {
 		logLevel.Set(slog.LevelDebug)
 	}
 
-	if forwardAddress == "" {
-		logger.FatalWithExitingMessage("The forward address is empty.", nil)
+	if len(forwardAddresses) == 0 {
+		logger.FatalWithExitingMessage("No forward addresses.", nil)
 	}
 
 	if mode == "" {
@@ -539,7 +539,7 @@ func main() {
 	dnsResolver, err := resolver.New(
 		errGroupCtx,
 		mode,
-		forwardAddress,
+		forwardAddresses,
 		serverName,
 		resolver_config.WithMaxConnections(maxConnections),
 		resolver_config.WithMinIdleConnections(minWarmConnections),
@@ -555,7 +555,7 @@ func main() {
 		logger.FatalWithExitingMessage(
 			"An error occurred when creating the TCP resolver.",
 			err,
-			forwardAddress,
+			forwardAddresses,
 		)
 	}
 	defer func() {
