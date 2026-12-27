@@ -417,6 +417,11 @@ func TestNew_ServerAddresses(t *testing.T) {
 		{name: "empty", mode: "dot", addresses: []string{""}, wantErr: true},
 		{name: "fallback without a port", mode: "dot", addresses: []string{firstAddress, "192.0.2.2"}, wantErr: true},
 		{name: "fallback with an empty port", mode: "dot", addresses: []string{firstAddress, "192.0.2.2:"}, wantErr: true},
+		{name: "fallback with port zero", mode: "dot", addresses: []string{firstAddress, "192.0.2.2:0"}, wantErr: true},
+		{name: "fallback with a port too high", mode: "dot", addresses: []string{firstAddress, "192.0.2.2:85333"}, wantErr: true},
+		{name: "fallback with a negative port", mode: "dot", addresses: []string{firstAddress, "192.0.2.2:-1"}, wantErr: true},
+		{name: "fallback with an unknown port", mode: "dot", addresses: []string{firstAddress, "192.0.2.2:notaport"}, wantErr: true},
+		{name: "named port", mode: "dot", addresses: []string{"192.0.2.2:domain"}},
 		{name: "fallback without a host", mode: "dot", addresses: []string{firstAddress, ":853"}, wantErr: true},
 		{name: "one over doq", mode: "doq", addresses: []string{firstAddress}},
 		{name: "two over doq", mode: "doq", addresses: []string{firstAddress, secondAddress}, wantErr: true, wantIs: dnsResolverErrors.ErrMultipleServers},
@@ -599,7 +604,7 @@ func TestServeDNS_FailsOverFromAPooledConnection(t *testing.T) {
 		if document.Server.Address != host || document.Server.Ip != host || document.Server.Port.String() != port {
 			t.Errorf("server = %+v; want %s", document.Server, first.address)
 		}
-		if !strings.Contains(line, "connection refused") {
+		if !strings.Contains(document.Error.Message, "connection refused") {
 			t.Errorf("the line does not say why: %s", line)
 		}
 	}

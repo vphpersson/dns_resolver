@@ -67,7 +67,7 @@ func newUpstreams(addresses []string, dial dialFunc, ping pingFunc) *upstreams {
 
 // checkServerAddresses reports an address that could never be dialed. A
 // mistyped fallback would otherwise show only once it was needed.
-func checkServerAddresses(addresses []string) error {
+func checkServerAddresses(ctx context.Context, addresses []string) error {
 	if len(addresses) == 0 {
 		return altshiftErrors.NewWithTrace(empty_error.New("dns servers"))
 	}
@@ -79,7 +79,12 @@ func checkServerAddresses(addresses []string) error {
 		if host == "" {
 			return altshiftErrors.NewWithTrace(empty_error.New("dns server host"), address)
 		}
-		if port == "" {
+		portNumber, err := net.DefaultResolver.LookupPort(ctx, "tcp", port)
+		if err != nil {
+			return altshiftErrors.NewWithTrace(fmt.Errorf("lookup port: %w", err), address)
+		}
+		// An empty port is looked up as zero.
+		if portNumber == 0 {
 			return altshiftErrors.NewWithTrace(empty_error.New("dns server port"), address)
 		}
 	}

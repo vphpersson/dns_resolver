@@ -1259,7 +1259,7 @@ func New(ctx context.Context, mode string, serverAddresses []string, serverName 
 		return nil, altshiftErrors.NewWithTrace(empty_error.New("mode"))
 	}
 
-	if err := checkServerAddresses(serverAddresses); err != nil {
+	if err := checkServerAddresses(ctx, serverAddresses); err != nil {
 		return nil, altshiftErrors.New(fmt.Errorf("check server addresses: %w", err), serverAddresses)
 	}
 

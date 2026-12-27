@@ -31,9 +31,9 @@ import (
 	altshiftErrorLogger "github.com/altshiftab/utils_go/pkg/log/error_logger"
 	motmedelLogHandler "github.com/altshiftab/utils_go/pkg/log/handler"
 	schemaUtils "github.com/altshiftab/utils_go/pkg/schema/utils"
+	"github.com/altshiftab/utils_go/pkg/sync/errgroup"
 	"github.com/miekg/dns"
 	"golang.org/x/net/netutil"
-	"golang.org/x/sync/errgroup"
 )
 
 // Argument validation failures, wrapped with the offending value.
