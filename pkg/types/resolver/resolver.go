@@ -306,6 +306,8 @@ type resolverMetrics struct {
 	upstreamErrors   atomic.Uint64
 	exchangeErrors   atomic.Uint64
 	overloadRejected atomic.Uint64
+	// staleAnswered counts the requests answered from an expired answer.
+	staleAnswered atomic.Uint64
 	// clientOverloadRejected counts the requests refused for their client's
 	// own bound, apart from overloadRejected's global one.
 	clientOverloadRejected atomic.Uint64
@@ -325,6 +327,7 @@ type Metrics struct {
 	UpstreamErrors   uint64 `json:"upstream_errors"`
 	ExchangeErrors   uint64 `json:"exchange_errors"`
 	OverloadRejected uint64 `json:"overload_rejected"`
+	StaleAnswered    uint64 `json:"stale_answered"`
 	// ClientOverloadRejected counts the requests refused because their
 	// client had its own bound of forwards in flight.
 	ClientOverloadRejected uint64      `json:"client_overload_rejected"`
@@ -379,6 +382,7 @@ func (r *Resolver) Metrics() Metrics {
 		UpstreamErrors:         r.metrics.upstreamErrors.Load(),
 		ExchangeErrors:         r.metrics.exchangeErrors.Load(),
 		OverloadRejected:       r.metrics.overloadRejected.Load(),
+		StaleAnswered:          r.metrics.staleAnswered.Load(),
 		ClientOverloadRejected: r.metrics.clientOverloadRejected.Load(),
 	}
 	if r.Cache != nil {
@@ -782,6 +786,132 @@ func (r *Resolver) logBlocked(ctx context.Context, blocklist Blocklist, reason s
 	)
 }
 
+// staleTtl is the TTL an expired answer is given with, as RFC 8767 §4 has it:
+// short, so that the client soon asks again.
+const staleTtl = 30 * time.Second
+
+// askUpstream answers request from the upstream and caches the answer. An
+// error, logged and counted here, says that the upstream could not be asked or
+// did not answer; an rcode is an answer.
+func (r *Resolver) askUpstream(
+	requestCtx context.Context,
+	request *dns.Msg,
+	cacheKey cache.Key,
+	client netip.Addr,
+	requestDnsContext func() *dnsUtilsTypes.DnsContext,
+) (*dns.Msg, error) {
+	do := cacheKey.DO
+	var dnsContext dnsUtilsTypes.DnsContext
+	ctxWithTlsDns := altshiftTlsContext.WithTlsContext(dnsUtilsContext.WithDnsContextValue(requestCtx, &dnsContext))
+
+	query := newUpstreamQuery(request.Question[0], do, request.CheckingDisabled)
+
+	// A request waiting on the upstream holds a slot until it is
+	// answered or its deadline passes. With every slot taken it is
+	// refused at once, rather than adding another goroutine to the
+	// queue for a pooled connection; what the cache, the hosts file
+	// or a blocklist can answer is still answered.
+	// One client may hold only so many of the slots, so that one keeping
+	// the upstream busy leaves room for the others.
+	if !r.clientForwards.acquire(client) {
+		r.warnRejected(
+			requestCtx,
+			"client overload",
+			client,
+			requestDnsContext(),
+			makeEventGroup(
+				"dns_request_forward",
+				"The client's limit on requests waiting on the upstream was reached.",
+				"failure",
+				"connection", "denied",
+			),
+		)
+		r.metrics.clientOverloadRejected.Add(1)
+		return nil, dnsResolverErrors.ErrOverloaded
+	}
+	defer r.clientForwards.release(client)
+
+	if !r.acquireForwardSlot() {
+		r.warnRejected(
+			requestCtx,
+			"overload",
+			client,
+			requestDnsContext(),
+			makeEventGroup(
+				"dns_request_forward",
+				"The limit on requests waiting on the upstream was reached.",
+				"failure",
+				"connection", "denied",
+			),
+		)
+		r.metrics.overloadRejected.Add(1)
+		return nil, dnsResolverErrors.ErrOverloaded
+	}
+	defer r.releaseForwardSlot()
+
+	response, err := r.forward(ctxWithTlsDns, query)
+	trimLoggedMessages(ctxWithTlsDns)
+
+	if err != nil {
+		err = altshiftErrors.New(fmt.Errorf("handle: %w", err), query)
+		slog.ErrorContext(
+			altshiftContext.WithError(ctxWithTlsDns, err),
+			"",
+			makeEventGroup(
+				"dns_request_forward",
+				"An error occurred when handling a request.",
+				"failure",
+				"connection", "protocol", "error",
+			),
+		)
+		r.metrics.upstreamErrors.Add(1)
+		return nil, err
+	}
+
+	if response != nil {
+		slog.InfoContext(
+			ctxWithTlsDns,
+			"",
+			makeEventGroup(
+				"dns_request_forward",
+				"A DNS request was forwarded.",
+				"success",
+				"connection", "protocol", "info",
+			),
+		)
+
+		if do {
+			if response.Rcode == dns.RcodeServerFailure {
+				slog.WarnContext(
+					ctxWithTlsDns,
+					"",
+					makeEventGroup(
+						"dnssec_validation",
+						"The upstream returned SERVFAIL for a DNSSEC-enabled query.",
+						"failure",
+						"connection", "protocol", "error",
+					),
+				)
+			} else if response.AuthenticatedData {
+				slog.InfoContext(
+					ctxWithTlsDns,
+					"",
+					makeEventGroup(
+						"dnssec_validation",
+						"The upstream authenticated the response (AD=1).",
+						"success",
+						"connection", "protocol", "info",
+					),
+				)
+			}
+		}
+
+		r.Cache.Set(cacheKey, response, dnsContext.Time)
+	}
+
+	return response, nil
+}
+
 func (r *Resolver) ServeDNS(responseWriter dns.ResponseWriter, request *dns.Msg) {
 	if request == nil {
 		slog.WarnContext(
@@ -992,121 +1122,30 @@ func (r *Resolver) ServeDNS(responseWriter dns.ResponseWriter, request *dns.Msg)
 	}
 
 	if response == nil {
-		var dnsContext dnsUtilsTypes.DnsContext
-		ctxWithTlsDns := altshiftTlsContext.WithTlsContext(dnsUtilsContext.WithDnsContextValue(requestCtx, &dnsContext))
-
-		query := newUpstreamQuery(question, do, request.CheckingDisabled)
-
-		// A request waiting on the upstream holds a slot until it is
-		// answered or its deadline passes. With every slot taken it is
-		// refused at once, rather than adding another goroutine to the
-		// queue for a pooled connection; what the cache, the hosts file
-		// or a blocklist can answer is still answered.
-		// One client may hold only so many of the slots, so that one keeping
-		// the upstream busy leaves room for the others.
-		if !r.clientForwards.acquire(client) {
-			r.warnRejected(
-				requestCtx,
-				"client overload",
-				client,
-				requestDnsContext(),
-				makeEventGroup(
-					"dns_request_forward",
-					"The client's limit on requests waiting on the upstream was reached.",
-					"failure",
-					"connection", "denied",
-				),
-			)
-			r.metrics.clientOverloadRejected.Add(1)
-			r.metrics.responseServfail.Add(1)
-			writeErrorResponse(responseWriter, request, dns.RcodeServerFailure)
-			return
-		}
-		defer r.clientForwards.release(client)
-
-		if !r.acquireForwardSlot() {
-			r.warnRejected(
-				requestCtx,
-				"overload",
-				client,
-				requestDnsContext(),
-				makeEventGroup(
-					"dns_request_forward",
-					"The limit on requests waiting on the upstream was reached.",
-					"failure",
-					"connection", "denied",
-				),
-			)
-			r.metrics.overloadRejected.Add(1)
-			r.metrics.responseServfail.Add(1)
-			writeErrorResponse(responseWriter, request, dns.RcodeServerFailure)
-			return
-		}
-		defer r.releaseForwardSlot()
-
 		var err error
-		response, err = r.forward(ctxWithTlsDns, query)
-		trimLoggedMessages(ctxWithTlsDns)
-
+		response, err = r.askUpstream(requestCtx, request, cacheKey, client, requestDnsContext)
 		if err != nil {
-			slog.ErrorContext(
-				altshiftContext.WithError(
-					ctxWithTlsDns,
-					altshiftErrors.New(fmt.Errorf("handle: %w", err), query),
-				),
-				"",
-				makeEventGroup(
-					"dns_request_forward",
-					"An error occurred when handling a request.",
-					"failure",
-					"connection", "protocol", "error",
-				),
-			)
-			r.metrics.upstreamErrors.Add(1)
-			r.metrics.responseServfail.Add(1)
-			writeErrorResponse(responseWriter, request, dns.RcodeServerFailure)
-			return
-		}
-
-		if response != nil {
+			// With the upstream out of reach, an answer that has expired is
+			// likelier right than none is useful (RFC 8767).
+			stale, ok, _ := r.Cache.GetStale(cacheKey)
+			if !ok {
+				r.metrics.responseServfail.Add(1)
+				writeErrorResponse(responseWriter, request, dns.RcodeServerFailure)
+				return
+			}
 			slog.InfoContext(
-				ctxWithTlsDns,
+				dnsUtilsContext.WithDnsContextValue(requestCtx, requestDnsContext()),
 				"",
 				makeEventGroup(
-					"dns_request_forward",
-					"A DNS request was forwarded.",
+					"dns_request_stale",
+					"The upstream could not be asked; a request was answered from an expired answer.",
 					"success",
 					"connection", "protocol", "info",
 				),
 			)
-
-			if do {
-				if response.Rcode == dns.RcodeServerFailure {
-					slog.WarnContext(
-						ctxWithTlsDns,
-						"",
-						makeEventGroup(
-							"dnssec_validation",
-							"The upstream returned SERVFAIL for a DNSSEC-enabled query.",
-							"failure",
-							"connection", "protocol", "error",
-						),
-					)
-				} else if response.AuthenticatedData {
-					slog.InfoContext(
-						ctxWithTlsDns,
-						"",
-						makeEventGroup(
-							"dnssec_validation",
-							"The upstream authenticated the response (AD=1).",
-							"success",
-							"connection", "protocol", "info",
-						),
-					)
-				}
-			}
-
-			r.Cache.Set(cacheKey, response, dnsContext.Time)
+			r.metrics.staleAnswered.Add(1)
+			response, cacheHit, remainingTtl = stale, true, staleTtl
+		} else if response != nil {
 			forwarded = true
 		}
 	}
@@ -1272,6 +1311,7 @@ func New(ctx context.Context, mode string, serverAddresses []string, serverName 
 		Cache: cache.New(
 			cache.WithMaxEntries(config.CacheMaxEntries),
 			cache.WithMaxBytes(config.CacheMaxBytes),
+			cache.WithMaxStale(config.CacheMaxStale),
 		),
 		Mode:           mode,
 		RequestTimeout: config.RequestTimeout,

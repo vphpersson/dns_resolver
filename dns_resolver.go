@@ -376,6 +376,7 @@ func main() {
 	maxTcpConnections := defaultMaxTcpConnections
 	cacheMaxEntries := cache.DefaultMaxEntries
 	cacheMaxBytes := cache.DefaultMaxBytes
+	cacheMaxStaleString := cache.DefaultMaxStale.String()
 
 	parser := &argumentParserPkg.Parser{
 		ProgramName: programName,
@@ -398,6 +399,7 @@ func main() {
 			option.NewIntOption(0, "max-tcp-connections", "TCP client connections served at once", false, &maxTcpConnections),
 			option.NewIntOption(0, "cache-max-entries", "answers the cache holds at most; the least recently used go first", false, &cacheMaxEntries),
 			option.NewIntOption(0, "cache-max-bytes", "approximate memory the cached answers take at most, in bytes", false, &cacheMaxBytes),
+			option.NewStringOption(0, "cache-max-stale", "how long past its expiry an answer may still be given when the upstream cannot be asked, e.g. 24h; 0 disables", false, &cacheMaxStaleString),
 			option.NewStringOption('I', "info", "address:port for the diagnostic HTTP server (/metrics, /cache); omit to disable. Bind to loopback/LAN only", false, &infoAddress),
 		},
 	}
@@ -507,6 +509,14 @@ func main() {
 		)
 	}
 
+	cacheMaxStale, err := parseDuration(cacheMaxStaleString, true)
+	if err != nil {
+		logger.FatalWithExitingMessage(
+			"The cache's max stale time is invalid.",
+			altshiftErrors.NewWithTrace(fmt.Errorf("parse duration (cache max stale): %w", err), cacheMaxStaleString),
+		)
+	}
+
 	type blocklistConfig struct {
 		name string
 		path string
@@ -550,6 +560,7 @@ func main() {
 		resolver_config.WithMaxInFlightPerClient(maxInFlightPerClient),
 		resolver_config.WithCacheMaxEntries(cacheMaxEntries),
 		resolver_config.WithCacheMaxBytes(cacheMaxBytes),
+		resolver_config.WithCacheMaxStale(cacheMaxStale),
 	)
 	if err != nil {
 		logger.FatalWithExitingMessage(

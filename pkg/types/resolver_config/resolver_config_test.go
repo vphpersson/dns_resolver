@@ -1,6 +1,7 @@
 package resolver_config
 
 import (
+	"dns_resolver/pkg/types/cache"
 	"testing"
 	"time"
 )
@@ -16,6 +17,7 @@ func TestNew(t *testing.T) {
 		RequestTimeout:       DefaultRequestTimeout,
 		MaxInFlight:          DefaultMaxInFlight,
 		MaxInFlightPerClient: DefaultMaxInFlightPerClient,
+		CacheMaxStale:        cache.DefaultMaxStale,
 	}
 
 	testCases := []struct {
@@ -37,6 +39,7 @@ func TestNew(t *testing.T) {
 				WithMaxInFlightPerClient(9),
 				WithCacheMaxEntries(6),
 				WithCacheMaxBytes(7),
+				WithCacheMaxStale(8 * time.Hour),
 			},
 			want: func() Config {
 				return Config{
@@ -49,6 +52,7 @@ func TestNew(t *testing.T) {
 					MaxInFlightPerClient: 9,
 					CacheMaxEntries:      6,
 					CacheMaxBytes:        7,
+					CacheMaxStale:        8 * time.Hour,
 				}
 			},
 		},

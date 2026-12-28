@@ -25,6 +25,10 @@ const maxCacheTtl = 24 * time.Hour
 const maxNegativeTtl = time.Hour
 
 const (
+	// DefaultMaxStale is how long past its expiry an answer is kept for GetStale.
+	// RFC 8767 §5 suggests one to three days; the shorter leaves less time for
+	// an address to have moved.
+	DefaultMaxStale = 24 * time.Hour
 	// DefaultMaxEntries bounds the number of cached answers.
 	DefaultMaxEntries = 50_000
 	// DefaultMaxBytes bounds the approximate memory the cached answers take.
@@ -68,8 +72,11 @@ type Cache struct {
 
 	maxEntries int
 	maxBytes   int
+	// maxStale is how long past its expiry an entry is kept; 0 for not at all.
+	maxStale time.Duration
 
 	hits       atomic.Uint64
+	staleHits  atomic.Uint64
 	misses     atomic.Uint64
 	evictions  atomic.Uint64
 	insertions atomic.Uint64
@@ -85,6 +92,7 @@ type Stats struct {
 	MaxEntries int    `json:"max_entries"`
 	MaxBytes   int    `json:"max_bytes"`
 	Hits       uint64 `json:"hits"`
+	StaleHits  uint64 `json:"stale_hits"`
 	Misses     uint64 `json:"misses"`
 	Evictions  uint64 `json:"evictions"`
 	Insertions uint64 `json:"insertions"`
@@ -126,12 +134,23 @@ func WithMaxBytes(maxBytes int) Option {
 	}
 }
 
+// WithMaxStale keeps answers for GetStale that long past their expiry; 0 keeps
+// none, and < 0 keeps the default.
+func WithMaxStale(maxStale time.Duration) Option {
+	return func(c *Cache) {
+		if maxStale >= 0 {
+			c.maxStale = maxStale
+		}
+	}
+}
+
 func New(options ...Option) *Cache {
 	c := &Cache{
 		entries:    make(map[Key]*list.Element),
 		order:      list.New(),
 		maxEntries: DefaultMaxEntries,
 		maxBytes:   DefaultMaxBytes,
+		maxStale:   DefaultMaxStale,
 	}
 	for _, option := range options {
 		if option != nil {
@@ -175,8 +194,10 @@ func (c *Cache) Get(key Key) (*dns.Msg, bool, time.Duration) {
 
 	remainingTtl := time.Until(entry.Expiration)
 	if remainingTtl <= 0 {
-		c.removeElement(element)
-		c.evictions.Add(1)
+		if -remainingTtl >= c.staleFor(entry) {
+			c.removeElement(element)
+			c.evictions.Add(1)
+		}
 		c.misses.Add(1)
 		return nil, false, 0
 	}
@@ -184,6 +205,44 @@ func (c *Cache) Get(key Key) (*dns.Msg, bool, time.Duration) {
 	c.order.MoveToFront(element)
 	c.hits.Add(1)
 	return entry.Msg, true, remainingTtl
+}
+
+// staleFor is how long past its expiry entry is kept. An NXDOMAIN is not: a
+// client told SERVFAIL asks again, while one told the name does not exist
+// believes it, and the name may since have been made. A NODATA answer is, for
+// a client that asks for A and AAAA together may fail both for the failure of
+// one.
+func (c *Cache) staleFor(entry *Entry) time.Duration {
+	if entry.Msg == nil || entry.Msg.Rcode != dns.RcodeSuccess {
+		return 0
+	}
+	return c.maxStale
+}
+
+// GetStale returns the answer for key though it has expired, by no more than
+// the cache keeps answers past their expiry, and how long ago it did: what is
+// left to answer with when the upstream cannot be asked (RFC 8767).
+func (c *Cache) GetStale(key Key) (*dns.Msg, bool, time.Duration) {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+
+	element, ok := c.entries[key]
+	if !ok {
+		return nil, false, 0
+	}
+	entry, ok := element.Value.(*Entry)
+	if !ok {
+		return nil, false, 0
+	}
+
+	expiredFor := max(0, time.Since(entry.Expiration))
+	if expiredFor >= c.staleFor(entry) {
+		return nil, false, 0
+	}
+
+	c.order.MoveToFront(element)
+	c.staleHits.Add(1)
+	return entry.Msg, true, expiredFor
 }
 
 func (c *Cache) Set(key Key, message *dns.Msg, expirationReference *time.Time) bool {
@@ -222,13 +281,13 @@ func (c *Cache) Set(key Key, message *dns.Msg, expirationReference *time.Time) b
 	// recurse for, from what it happened to have cached, sends just that.
 	negative := isNegative(message)
 	if negative && !hasSoa(message.Ns) {
-		c.rejections.Add(1)
+		c.supersede(key)
 		return false
 	}
 
 	ttl := dns_utils.EffectiveMessageTtl(message)
 	if ttl <= 0 {
-		c.rejections.Add(1)
+		c.supersede(key)
 		return false
 	}
 	ttl = min(ttl, maxCacheTtl)
@@ -239,14 +298,14 @@ func (c *Cache) Set(key Key, message *dns.Msg, expirationReference *time.Time) b
 	size := entrySize(key, message)
 	entry := &Entry{Key: key, Msg: message, Expiration: expirationReference.Add(ttl), size: size}
 
-	c.mutex.Lock()
-	defer c.mutex.Unlock()
-
 	// An answer too large for the whole cache would only empty it.
 	if size > c.maxBytes {
-		c.rejections.Add(1)
+		c.supersede(key)
 		return false
 	}
+
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
 
 	if element, ok := c.entries[key]; ok {
 		c.removeElement(element)
@@ -265,6 +324,19 @@ func (c *Cache) Set(key Key, message *dns.Msg, expirationReference *time.Time) b
 	}
 
 	return true
+}
+
+// supersede drops what is kept for key, on an answer that says something else
+// but is not to be cached itself: GetStale would otherwise give the old one.
+func (c *Cache) supersede(key Key) {
+	c.rejections.Add(1)
+
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+
+	if element, ok := c.entries[key]; ok {
+		c.removeElement(element)
+	}
 }
 
 // isNegative reports whether message says the name does not exist (NXDOMAIN)
@@ -310,6 +382,7 @@ func (c *Cache) Stats() Stats {
 		MaxEntries: c.maxEntries,
 		MaxBytes:   c.maxBytes,
 		Hits:       c.hits.Load(),
+		StaleHits:  c.staleHits.Load(),
 		Misses:     c.misses.Load(),
 		Evictions:  c.evictions.Load(),
 		Insertions: c.insertions.Load(),
@@ -404,7 +477,7 @@ func (c *Cache) DeleteName(name string) int {
 	return removed
 }
 
-// sweep removes expired entries.
+// sweep removes the entries expired for longer than they are kept.
 func (c *Cache) sweep() {
 	now := time.Now()
 
@@ -413,7 +486,7 @@ func (c *Cache) sweep() {
 
 	for element := c.order.Front(); element != nil; {
 		next := element.Next()
-		if entry, ok := element.Value.(*Entry); ok && now.After(entry.Expiration) {
+		if entry, ok := element.Value.(*Entry); ok && now.After(entry.Expiration.Add(c.staleFor(entry))) {
 			c.removeElement(element)
 			c.evictions.Add(1)
 		}

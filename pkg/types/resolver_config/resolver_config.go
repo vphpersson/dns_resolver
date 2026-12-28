@@ -1,6 +1,9 @@
 package resolver_config
 
-import "time"
+import (
+	"dns_resolver/pkg/types/cache"
+	"time"
+)
 
 const (
 	// DefaultMaxConnections is the default upper bound on the number of
@@ -66,6 +69,9 @@ type Config struct {
 	// cache's own defaults in place.
 	CacheMaxEntries int
 	CacheMaxBytes   int
+	// CacheMaxStale is how long past its expiry an answer may still be given
+	// when the upstream cannot be asked; 0 for not at all.
+	CacheMaxStale time.Duration
 }
 
 // Option mutates a Config.
@@ -138,6 +144,14 @@ func WithCacheMaxBytes(cacheMaxBytes int) Option {
 	}
 }
 
+// WithCacheMaxStale sets how long past its expiry an answer may still be given
+// when the upstream cannot be asked.
+func WithCacheMaxStale(cacheMaxStale time.Duration) Option {
+	return func(config *Config) {
+		config.CacheMaxStale = cacheMaxStale
+	}
+}
+
 // New returns a Config populated with defaults, with the given Options applied
 // in order.
 func New(options ...Option) *Config {
@@ -149,6 +163,7 @@ func New(options ...Option) *Config {
 		RequestTimeout:       DefaultRequestTimeout,
 		MaxInFlight:          DefaultMaxInFlight,
 		MaxInFlightPerClient: DefaultMaxInFlightPerClient,
+		CacheMaxStale:        cache.DefaultMaxStale,
 	}
 	for _, option := range options {
 		if option != nil {
