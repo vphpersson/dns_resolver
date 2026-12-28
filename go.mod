@@ -5,8 +5,7 @@ go 1.27
 require (
 	github.com/altshiftab/dns_utils v0.3.2
 	github.com/altshiftab/dns_utils/pkg/quic v0.1.0
-	github.com/altshiftab/utils_go v1.171.1
-	github.com/fsnotify/fsnotify v1.10.1
+	github.com/altshiftab/utils_go v1.173.0
 	github.com/miekg/dns v1.1.74
 	github.com/quic-go/quic-go v0.67.0
 	golang.org/x/net v0.65.0

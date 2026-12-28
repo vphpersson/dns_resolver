@@ -8,14 +8,13 @@ import (
 	"log/slog"
 	"net"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync/atomic"
 
 	altshiftContext "github.com/altshiftab/utils_go/pkg/context"
 	altshiftErrors "github.com/altshiftab/utils_go/pkg/errors"
-	"github.com/fsnotify/fsnotify"
+	"github.com/altshiftab/utils_go/pkg/os/file_watcher"
 	"github.com/miekg/dns"
 )
 
@@ -321,42 +320,27 @@ func (h *Hosts) Resolve(request *dns.Msg) *dns.Msg {
 }
 
 // Watch blocks until ctx is cancelled, reloading the hosts file whenever it
-// changes. The parent directory is watched (rather than the file itself) so
-// that editors that write atomically via rename are handled correctly, and
-// reload errors are logged through slog instead of aborting the watch.
+// changes, also when it is replaced by a rename as editors do. What goes wrong
+// is logged rather than returned once it watches: names are answered from the
+// file as last read, which is better than from nothing.
 func (h *Hosts) Watch(ctx context.Context) error {
 	if h == nil {
 		return nil
 	}
 
-	absPath, err := filepath.Abs(h.path)
+	watcher, err := file_watcher.New(h.path)
 	if err != nil {
-		return altshiftErrors.NewWithTrace(fmt.Errorf("filepath abs: %w", err), h.path)
-	}
-	dir := filepath.Dir(absPath)
-	name := filepath.Base(absPath)
-
-	watcher, err := fsnotify.NewWatcher()
-	if err != nil {
-		return altshiftErrors.NewWithTrace(fmt.Errorf("fsnotify new watcher: %w", err))
-	}
-	defer watcher.Close()
-
-	if err := watcher.Add(dir); err != nil {
-		return altshiftErrors.NewWithTrace(fmt.Errorf("fsnotify watcher add: %w", err), dir)
+		return altshiftErrors.New(fmt.Errorf("file watcher new: %w", err), h.path)
 	}
 
-	logReloadError := func(err error) {
+	logError := func(err error, action string, reason string) {
 		slog.ErrorContext(
-			altshiftContext.WithError(
-				ctx,
-				fmt.Errorf("hosts reload: %w", err),
-			),
+			altshiftContext.WithError(ctx, err),
 			"",
 			slog.Group(
 				"event",
-				slog.String("action", "hosts_reload"),
-				slog.String("reason", "An error occurred when reloading the hosts file."),
+				slog.String("action", action),
+				slog.String("reason", reason),
 				slog.String("kind", "event"),
 				slog.String("outcome", "failure"),
 				slog.Any("category", []string{"file"}),
@@ -365,43 +349,17 @@ func (h *Hosts) Watch(ctx context.Context) error {
 		)
 	}
 
-	for {
-		select {
-		case <-ctx.Done():
-			return nil
-		case event, ok := <-watcher.Events:
-			if !ok {
-				return nil
-			}
-			if filepath.Base(event.Name) != name {
-				continue
-			}
-			if event.Op&(fsnotify.Write|fsnotify.Create|fsnotify.Rename|fsnotify.Remove) == 0 {
-				continue
-			}
-			if err := h.Reload(ctx); err != nil {
-				logReloadError(err)
-			}
-		case err, ok := <-watcher.Errors:
-			if !ok {
-				return nil
-			}
-			slog.WarnContext(
-				altshiftContext.WithError(
-					ctx,
-					fmt.Errorf("fsnotify watcher: %w", err),
-				),
-				"",
-				slog.Group(
-					"event",
-					slog.String("action", "hosts_watch"),
-					slog.String("reason", "A file watcher error occurred."),
-					slog.String("kind", "event"),
-					slog.String("outcome", "failure"),
-					slog.Any("category", []string{"file"}),
-					slog.Any("type", []string{"error"}),
-				),
-			)
+	err = watcher.Run(ctx, func() {
+		if err := h.Reload(ctx); err != nil {
+			logError(fmt.Errorf("hosts reload: %w", err), "hosts_reload", "An error occurred when reloading the hosts file.")
 		}
+	})
+	if err != nil {
+		logError(
+			altshiftErrors.New(fmt.Errorf("file watcher run: %w", err), h.path),
+			"hosts_watch", "The hosts file is no longer watched; changes to it need a restart.",
+		)
 	}
+
+	return nil
 }

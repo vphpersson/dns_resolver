@@ -2,10 +2,8 @@ github.com/altshiftab/dns_utils v0.3.2 h1:7bN6sj/7aX5spl5yMTw0aUFzaQDMh6o+HozHDc
 github.com/altshiftab/dns_utils v0.3.2/go.mod h1:Lvq2wPP0VA0DiT07XdjIYbXM2Zpsn4MN5Z4odFRdrOA=
 github.com/altshiftab/dns_utils/pkg/quic v0.1.0 h1:I3Ub4QpurtRcXVuO3w5Gx9W5z/hOkpbueYpzflXcMK4=
 github.com/altshiftab/dns_utils/pkg/quic v0.1.0/go.mod h1:j+WNYbwHzpbdPBiBprTa4rsUmdPhOy0QKJYaQjD9rbg=
-github.com/altshiftab/utils_go v1.171.1 h1:ilrYoTaJI4BEIvViETa8Ijeac6BxDMzT2ul8ZbHLlmI=
-github.com/altshiftab/utils_go v1.171.1/go.mod h1:lNBqVAWMIhIISNz0pOQnsqRsCPg6S50Q62GH6slGBOk=
-github.com/fsnotify/fsnotify v1.10.1 h1:b0/UzAf9yR5rhf3RPm9gf3ehBPpf0oZKIjtpKrx59Ho=
-github.com/fsnotify/fsnotify v1.10.1/go.mod h1:TLheqan6HD6GBK6PrDWyDPBaEV8LspOxvPSjC+bVfgo=
+github.com/altshiftab/utils_go v1.173.0 h1:OKNvamM17oa1T9QY2jj2ilOp0tUuoBBPFd23b6Im45c=
+github.com/altshiftab/utils_go v1.173.0/go.mod h1:lNBqVAWMIhIISNz0pOQnsqRsCPg6S50Q62GH6slGBOk=
 github.com/miekg/dns v1.1.74 h1:L8cDl5Wp6b/17P0GWzWj1kikjJZ1iGhoqSwcxpM1Vok=
 github.com/miekg/dns v1.1.74/go.mod h1:ZUqmJcMPWPy+rZbk6jrZnjjQKlVG6rWqurbnm1tD50w=
 github.com/quic-go/go-ossfuzz-seeds v0.1.0 h1:APacT+iIaNF6fd8AGEiN3bT/Jtkd2jz4v4TzM7MFjy0=

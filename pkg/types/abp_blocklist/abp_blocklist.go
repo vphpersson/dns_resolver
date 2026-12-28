@@ -10,14 +10,13 @@ import (
 	"io"
 	"log/slog"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync/atomic"
 
 	altshiftContext "github.com/altshiftab/utils_go/pkg/context"
 	altshiftErrors "github.com/altshiftab/utils_go/pkg/errors"
+	"github.com/altshiftab/utils_go/pkg/os/file_watcher"
 	"github.com/altshiftab/utils_go/pkg/schema"
-	"github.com/fsnotify/fsnotify"
 	"golang.org/x/net/idna"
 )
 
@@ -432,125 +431,101 @@ func readFile(path string, maxSize int64) ([]byte, error) {
 }
 
 // Watch blocks until ctx is cancelled, reloading the blocklist file whenever
-// it changes. The parent directory is watched (rather than the file itself)
-// so that updaters that write atomically via rename are handled correctly,
-// and reload errors are logged through slog instead of aborting the watch.
+// it changes, also when it is replaced by a rename as updaters do. What goes
+// wrong is logged rather than returned once it watches: the list as last read
+// is better than none.
 func (s *Source) Watch(ctx context.Context) error {
 	if s == nil {
 		return nil
 	}
 
-	absPath, err := filepath.Abs(s.path)
+	watcher, err := file_watcher.New(s.path)
 	if err != nil {
-		return altshiftErrors.NewWithTrace(fmt.Errorf("filepath abs: %w", err), s.path)
-	}
-	dir := filepath.Dir(absPath)
-	base := filepath.Base(absPath)
-
-	watcher, err := fsnotify.NewWatcher()
-	if err != nil {
-		return altshiftErrors.NewWithTrace(fmt.Errorf("fsnotify new watcher: %w", err))
-	}
-	defer watcher.Close()
-
-	if err := watcher.Add(dir); err != nil {
-		return altshiftErrors.NewWithTrace(fmt.Errorf("fsnotify watcher add: %w", err), dir)
+		return altshiftErrors.New(fmt.Errorf("file watcher new: %w", err), s.path)
 	}
 
-	for {
-		select {
-		case <-ctx.Done():
-			return nil
-		case event, ok := <-watcher.Events:
-			if !ok {
-				return nil
-			}
-			if filepath.Base(event.Name) != base {
-				continue
-			}
-			if event.Op&(fsnotify.Write|fsnotify.Create|fsnotify.Rename|fsnotify.Remove) == 0 {
-				continue
-			}
-			changed, err := s.Reload()
-			if err != nil {
-				slog.ErrorContext(
-					altshiftContext.WithError(
-						ctx,
-						altshiftErrors.New(fmt.Errorf("reload: %w", err), s.name, s.path),
-					),
-					"",
-					slog.Group(
-						"event",
-						slog.String("action", "blocklist_reload"),
-						slog.String("reason", "An error occurred when reloading a blocklist."),
-						slog.String("kind", "event"),
-						slog.String("outcome", "failure"),
-						slog.Any("category", []string{"file"}),
-						slog.Any("type", []string{"error"}),
-					),
-				)
-				continue
-			}
-			if !changed {
-				slog.DebugContext(
-					ctx,
-					"",
-					slog.Group(
-						"event",
-						slog.String("action", "blocklist_reload"),
-						slog.String("reason", "A blocklist file change produced no content difference."),
-						slog.String("kind", "event"),
-						slog.String("outcome", "success"),
-						slog.Any("category", []string{"file"}),
-						slog.Any("type", []string{"info"}),
-					),
-					slog.Group("blocklist", slog.String("name", s.name), slog.String("path", s.path)),
-				)
-				continue
-			}
-			var version string
-			if list := s.snapshot.Load(); list != nil && list.Rule != nil {
-				version = list.Rule.Version
-			}
-			slog.InfoContext(
+	if err := watcher.Run(ctx, func() { s.reloadChanged(ctx) }); err != nil {
+		slog.ErrorContext(
+			altshiftContext.WithError(
 				ctx,
-				"",
-				slog.Group(
-					"event",
-					slog.String("action", "blocklist_updated"),
-					slog.String("reason", "A blocklist was reloaded."),
-					slog.String("kind", "event"),
-					slog.String("outcome", "success"),
-					slog.Any("category", []string{"file"}),
-					slog.Any("type", []string{"change"}),
-				),
-				slog.Group(
-					"blocklist",
-					slog.String("name", s.name),
-					slog.String("path", s.path),
-					slog.String("version", version),
-				),
-			)
-		case err, ok := <-watcher.Errors:
-			if !ok {
-				return nil
-			}
-			slog.WarnContext(
-				altshiftContext.WithError(
-					ctx,
-					altshiftErrors.New(fmt.Errorf("fsnotify watcher: %w", err), s.name, s.path),
-				),
-				"",
-				slog.Group(
-					"event",
-					slog.String("action", "blocklist_watch"),
-					slog.String("reason", "A file watcher error occurred."),
-					slog.String("kind", "event"),
-					slog.String("outcome", "failure"),
-					slog.Any("category", []string{"file"}),
-					slog.Any("type", []string{"error"}),
-				),
-			)
-		}
+				altshiftErrors.New(fmt.Errorf("file watcher run: %w", err), s.name, s.path),
+			),
+			"",
+			slog.Group(
+				"event",
+				slog.String("action", "blocklist_watch"),
+				slog.String("reason", "A blocklist is no longer watched; changes to it need a restart."),
+				slog.String("kind", "event"),
+				slog.String("outcome", "failure"),
+				slog.Any("category", []string{"file"}),
+				slog.Any("type", []string{"error"}),
+			),
+		)
 	}
+
+	return nil
+}
+
+// reloadChanged reloads the file after a change to it, logging what came of it.
+func (s *Source) reloadChanged(ctx context.Context) {
+	changed, err := s.Reload()
+	if err != nil {
+		slog.ErrorContext(
+			altshiftContext.WithError(
+				ctx,
+				altshiftErrors.New(fmt.Errorf("reload: %w", err), s.name, s.path),
+			),
+			"",
+			slog.Group(
+				"event",
+				slog.String("action", "blocklist_reload"),
+				slog.String("reason", "An error occurred when reloading a blocklist."),
+				slog.String("kind", "event"),
+				slog.String("outcome", "failure"),
+				slog.Any("category", []string{"file"}),
+				slog.Any("type", []string{"error"}),
+			),
+		)
+		return
+	}
+	if !changed {
+		slog.DebugContext(
+			ctx,
+			"",
+			slog.Group(
+				"event",
+				slog.String("action", "blocklist_reload"),
+				slog.String("reason", "A blocklist file change produced no content difference."),
+				slog.String("kind", "event"),
+				slog.String("outcome", "success"),
+				slog.Any("category", []string{"file"}),
+				slog.Any("type", []string{"info"}),
+			),
+			slog.Group("blocklist", slog.String("name", s.name), slog.String("path", s.path)),
+		)
+		return
+	}
+	var version string
+	if list := s.snapshot.Load(); list != nil && list.Rule != nil {
+		version = list.Rule.Version
+	}
+	slog.InfoContext(
+		ctx,
+		"",
+		slog.Group(
+			"event",
+			slog.String("action", "blocklist_updated"),
+			slog.String("reason", "A blocklist was reloaded."),
+			slog.String("kind", "event"),
+			slog.String("outcome", "success"),
+			slog.Any("category", []string{"file"}),
+			slog.Any("type", []string{"change"}),
+		),
+		slog.Group(
+			"blocklist",
+			slog.String("name", s.name),
+			slog.String("path", s.path),
+			slog.String("version", version),
+		),
+	)
 }
